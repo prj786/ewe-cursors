@@ -1,0 +1,58 @@
+# Build the Arch package for every version tag and attach it to a GitHub
+# release; the [ewe] repository's publish workflow downloads it.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build Arch package
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm --needed git github-cli python librsvg xorg-xcursorgen
+
+      - name: Check out the tag
+        uses: actions/checkout@v4
+
+      - name: Build the package with makepkg
+        run: |
+          # 0.1.0-beta -> 0.1.0beta: an Arch pkgver may not hold a hyphen
+          ver="${GITHUB_REF_NAME#v}"; pkgver="${ver//-/}"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sed -i "s/^_tag=.*/_tag=$GITHUB_REF_NAME/; s/^pkgver=.*/pkgver=$pkgver/" PKGBUILD
+          grep -E '^(_tag|pkgver)=' PKGBUILD
+          # the source tarball IS this checkout: makepkg uses a local file of the source's name
+          git archive --format=tar.gz --prefix="ewe-cursors-$ver/" -o "ewe-cursor-theme-$pkgver.tar.gz" HEAD
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          su builder -c "makepkg --noconfirm --skipchecksums"
+
+      - name: Check the package contents
+        run: |
+          pkg="$(ls ewe-cursor-theme-*.pkg.tar.zst)"
+          tar --zstd -tf "$pkg" > /tmp/files
+          fail=0
+          for t in Ewe-White Ewe-Black Ewe-Facet-White Ewe-Facet-Black; do
+            for f in index.theme cursors/left_ptr cursors/default cursors/wait; do
+              grep -qx "usr/share/icons/$t/$f" /tmp/files || { echo "::error::missing: $t/$f"; fail=1; }
+            done
+          done
+          ! grep -q hyprcursors /tmp/files || { echo "::error::a hyprcursor theme could become everyone's default"; fail=1; }
+          exit $fail
+
+      - name: Attach the package to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""; case "$GITHUB_REF_NAME" in *-alpha*|*-beta*) pre="--prerelease" ;; esac
+          pkg="$(ls ewe-cursor-theme-*.pkg.tar.zst)"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" $pre \
+            --title "$GITHUB_REF_NAME" --generate-notes "$pkg" \
+          || gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$pkg"
